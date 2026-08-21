@@ -10,6 +10,7 @@ from urllib.parse import urlparse, urlunparse, unquote
 import regex as re
 from bs4 import BeautifulSoup
 from bs4.element import Tag
+import json
 
 from jobspy.exception import LinkedInException
 from jobspy.linkedin.constant import headers
@@ -39,6 +40,7 @@ from jobspy.util import (
     create_session,
     remove_attributes,
     create_logger,
+    extract_salary,
 )
 
 log = create_logger("LinkedIn")
@@ -224,6 +226,17 @@ class LinkedIn(Scraper):
         if full_descr:
             job_details = self._get_job_details(job_id)
             description = job_details.get("description")
+            # If no salary was found on the search card, use salary extracted from job details
+            if not compensation and job_details.get("compensation"):
+                cd = job_details.get("compensation")
+                try:
+                    compensation = Compensation(
+                        min_amount=cd.get("min_amount"),
+                        max_amount=cd.get("max_amount"),
+                        currency=cd.get("currency"),
+                    )
+                except Exception:
+                    compensation = None
         is_remote = is_job_remote(title, description, location)
 
         return JobPost(
@@ -274,6 +287,73 @@ class LinkedIn(Scraper):
                 description = markdown_converter(description)
             elif self.scraper_input.description_format == DescriptionFormat.PLAIN:
                 description = plain_converter(description)
+
+        # Attempt to extract salary from structured JSON-LD first, then fallback to text extraction
+        salary_comp = None
+        try:
+            # Look for JSON-LD JobPosting with baseSalary
+            for script in soup.find_all("script", type="application/ld+json"):
+                try:
+                    payload = json.loads(script.string or "{}")
+                except Exception:
+                    continue
+                # payload may be a list
+                candidates = payload if isinstance(payload, list) else [payload]
+                for obj in candidates:
+                    if not isinstance(obj, dict):
+                        continue
+                    typ = obj.get("@type") or obj.get("type")
+                    if typ and "JobPosting" in typ and obj.get("baseSalary"):
+                        base = obj.get("baseSalary")
+                        # base can be dict or string; handle dict
+                        if isinstance(base, dict):
+                            val = base.get("value") or base.get("$") or base
+                            if isinstance(val, dict):
+                                min_val = val.get("minValue") or val.get("value")
+                                max_val = val.get("maxValue") or None
+                                currency = val.get("currency") or base.get("currency") or None
+                                unit = val.get("unitText") or base.get("unitText") or None
+                                try:
+                                    min_v = int(float(str(min_val))) if min_val is not None else None
+                                except Exception:
+                                    min_v = min_val
+                                try:
+                                    max_v = int(float(str(max_val))) if max_val is not None else None
+                                except Exception:
+                                    max_v = max_val
+                                salary_comp = {
+                                    "min_amount": min_v,
+                                    "max_amount": max_v,
+                                    "currency": currency,
+                                    "interval": unit,
+                                }
+                                break
+                        # if base is simple string, let text extraction handle it below
+                if salary_comp:
+                    break
+            # fallback: extract from visible text
+            if not salary_comp:
+                salary_text_source = (
+                    div_content.get_text(separator=" ") if div_content is not None else response.text
+                )
+                interval, min_a, max_a, cur = extract_salary(salary_text_source)
+                if min_a:
+                    try:
+                        min_val = int(min_a)
+                    except Exception:
+                        min_val = min_a
+                    try:
+                        max_val = int(max_a) if max_a else None
+                    except Exception:
+                        max_val = max_a
+                    salary_comp = {
+                        "min_amount": min_val,
+                        "max_amount": max_val,
+                        "currency": cur,
+                        "interval": interval,
+                    }
+        except Exception:
+            salary_comp = None
         h3_tag = soup.find(
             "h3", text=lambda text: text and "Job function" in text.strip()
         )
@@ -298,6 +378,7 @@ class LinkedIn(Scraper):
             "job_type": parse_job_type(soup),
             "job_url_direct": self._parse_job_url_direct(soup),
             "company_logo": company_logo,
+            "compensation": salary_comp,
             "job_function": job_function,
         }
 
